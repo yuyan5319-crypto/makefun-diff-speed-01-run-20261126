@@ -1,91 +1,56 @@
-// A faster drop-in for makefun-diff 1.0.0: run(input) returns exactly the
-// patch makefun-diff returns for { old, new }, as one JSON string.
-//
-// How it works, in the spec's own terms. A text is cut after every "\n"
-// (the only separator; a "\r" stays part of its line) and a last line with
-// no "\n" is a line too. Two lines are equal only when they are the same
-// code units, newline or its absence included. The edit script keeps the
-// common prefix of lines, then the common suffix of the lines left; between
-// them Myers's greedy search runs from the first lines, keeping on each
-// diagonal the path reaching furthest into the old text and, when a deletion
-// and an insertion reach the same point, the deletion's, never moving past
-// either text's end, pruning no edge diagonal, and following every run of
-// lines equal in both as far as it goes; the first path to reach both ends
-// is the script. The patch then lists hunks of up to 3 kept lines around
-// each run of changes, runs at most 6 kept lines apart sharing a hunk.
-//
-// Speed comes from doing the search over small integers instead of strings:
-// every distinct line is interned once to an id, so line equality is one
-// integer compare, and the search keeps only the furthest-x trace of each
-// d in typed arrays (no object per path, no linked list), walking the trace
-// back to rebuild the script.
+// Variant B: +1-encoded V trace (0 = dead diagonal, no fill), edge-split k
+// loop, intern on the raw split part (newline flag folded into the id).
+// Same spec, same outputs as variant A.
 
-/** The op of a kept, a deleted and an inserted line. */
 const KEEP = 0;
 const DELETE = 1;
 const INSERT = 2;
 
-/** The patch's first word, and the kept lines a hunk shows around a change. */
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
 
-/**
- * Split a text into its lines (each with its "\n", the last one without when
- * the text does not end in one) and intern every line to an id through the
- * shared map, so equal lines in either text share one id.
- */
+// Split a text into its lines and intern every line to an id through the
+// shared map, so equal lines in either text share one id. The raw split
+// parts are kept, not the lines with "\n" re-attached: only the lines a
+// hunk prints ever need their newline back, so the rest never pay for it.
+// A line's id is its part's base id doubled, plus 1 when it is the last
+// line of a text that ends with no newline (the only line without one), so
+// two lines share an id exactly when they are the same code units,
+// newline or its absence included.
 function splitLines(text, idsByLine, nextId) {
   const parts = text.split('\n');
   const last = parts.length - 1;
   const count = last + (parts[last] !== '' ? 1 : 0);
-  const lines = new Array(count);
   const ids = new Int32Array(count);
   for (let i = 0; i < last; i++) {
-    const line = parts[i] + '\n';
-    lines[i] = line;
-    let id = idsByLine.get(line);
-    if (id === undefined) {
-      id = nextId.value++;
-      idsByLine.set(line, id);
+    const part = parts[i];
+    let base = idsByLine.get(part);
+    if (base === undefined) {
+      base = nextId.value++;
+      idsByLine.set(part, base);
     }
-    ids[i] = id;
+    ids[i] = base * 2;
   }
   if (parts[last] !== '') {
-    const line = parts[last];
-    lines[last] = line;
-    let id = idsByLine.get(line);
-    if (id === undefined) {
-      id = nextId.value++;
-      idsByLine.set(line, id);
+    const part = parts[last];
+    let base = idsByLine.get(part);
+    if (base === undefined) {
+      base = nextId.value++;
+      idsByLine.set(part, base);
     }
-    ids[last] = id;
+    ids[last] = base * 2 + 1;
   }
-  return { lines, ids };
+  return { parts, last, ids };
 }
 
-/**
- * The edit script of the middle slices a (old ids) into b (new ids) as runs
- * of { kind, count } in order, by the spec's Myers search: for d = 0, 1, ...
- * and each diagonal k = x - y from -d to d in steps of 2, the furthest x a
- * path of d edits reaches on k is one old line past the (d-1)-point on k - 1
- * (a deletion) or one new line past the (d-1)-point on k + 1 (an insertion),
- * whichever lies further into the old text, the deletion when both reach one
- * point; a move past the end of either text is no candidate; from that point
- * the path follows every line equal in both as far as it goes. The first
- * path to reach both ends is the script.
- *
- * The forward pass keeps, for every d, the furthest x per diagonal in a
- * typed array (trace[d][k + d], -1 for a dead diagonal); the backtrack then
- * walks the trace from the terminating (d, k) back to (0, 0), re-deciding
- * each step with the same rule, which rebuilds the same script.
- */
 function editRuns(a, b) {
   const n = a.length;
   const m = b.length;
   if (n === 0) return m === 0 ? [] : [{ kind: INSERT, count: m }];
   if (m === 0) return [{ kind: DELETE, count: n }];
 
-  // Forward pass: trace[d] is the furthest x per diagonal k of d edits.
+  // trace[d][k + d] holds furthest x + 1 (0 = dead diagonal, so a fresh
+  // zero-filled typed array needs no fill).
   const trace = [];
   const v0 = new Int32Array(1);
   let x = 0;
@@ -94,7 +59,7 @@ function editRuns(a, b) {
     x++;
     y++;
   }
-  v0[0] = x;
+  v0[0] = x + 1;
   trace.push(v0);
   let D = 0;
   let kEnd = 0;
@@ -102,41 +67,77 @@ function editRuns(a, b) {
     let done = false;
     for (let d = 1; d <= n + m && !done; d++) {
       const vd = new Int32Array(2 * d + 1);
-      vd.fill(-1);
       const prev = trace[d - 1];
-      const prevLen = 2 * d - 1;
-      for (let k = -d; k <= d; k += 2) {
-        // prev index of diagonal k - 1 is k + d - 2 (valid when >= 0),
-        // of diagonal k + 1 is k + d (valid when < prevLen).
-        const pj = k + d - 2;
-        const pk = k + d;
-        const xDel = pj >= 0 ? prev[pj] : -1;
-        const xIns = pk < prevLen ? prev[pk] : -1;
-        const canDel = xDel >= 0 && xDel < n;
-        const canIns = xIns >= 0 && xIns - (k + 1) < m;
-        if (!canDel && !canIns) continue;
-        let xx;
-        if (canDel && (!canIns || xDel + 1 >= xIns)) xx = xDel + 1;
-        else xx = xIns;
-        let yy = xx - k;
-        while (xx < n && yy < m && a[xx] === b[yy]) {
-          xx++;
-          yy++;
+      const width = 2 * d + 1;
+      // k = -d: only the insertion from diagonal k + 1 can reach it.
+      {
+        const k = -d;
+        const sIns = prev[0];
+        if (sIns !== 0 && sIns - 1 - (k + 1) < m) {
+          let xx = sIns - 1;
+          let yy = xx - k;
+          while (xx < n && yy < m && a[xx] === b[yy]) {
+            xx++;
+            yy++;
+          }
+          vd[0] = xx + 1;
+          if (xx >= n && yy >= m) {
+            D = d;
+            kEnd = k;
+            done = true;
+          }
         }
-        vd[k + d] = xx;
-        if (xx >= n && yy >= m) {
-          D = d;
-          kEnd = k;
-          done = true;
-          break;
+      }
+      // Interior diagonals: both candidates in range.
+      if (!done) {
+        for (let k = -d + 2; k <= d - 2; k += 2) {
+          const sDel = prev[k + d - 2];
+          const sIns = prev[k + d];
+          // canDel: xDel = sDel - 1 < n (sDel > 0 means a path exists).
+          // canIns: yIns = sIns - 1 - (k + 1) < m.
+          const canDel = sDel !== 0 && sDel - 1 < n;
+          const canIns = sIns !== 0 && sIns - 1 - (k + 1) < m;
+          if (!canDel && !canIns) continue;
+          let xx;
+          // Deletion when its x (sDel) reaches at least the insertion's x (sIns - 1).
+          if (canDel && (!canIns || sDel >= sIns - 1)) xx = sDel;
+          else xx = sIns - 1;
+          let yy = xx - k;
+          while (xx < n && yy < m && a[xx] === b[yy]) {
+            xx++;
+            yy++;
+          }
+          vd[k + d] = xx + 1;
+          if (xx >= n && yy >= m) {
+            D = d;
+            kEnd = k;
+            done = true;
+            break;
+          }
+        }
+      }
+      // k = d: only the deletion from diagonal k - 1 can reach it.
+      if (!done) {
+        const k = d;
+        const sDel = prev[width - 3];
+        if (sDel !== 0 && sDel - 1 < n) {
+          let xx = sDel;
+          let yy = xx - k;
+          while (xx < n && yy < m && a[xx] === b[yy]) {
+            xx++;
+            yy++;
+          }
+          vd[width - 1] = xx + 1;
+          if (xx >= n && yy >= m) {
+            D = d;
+            kEnd = k;
+          }
         }
       }
       trace.push(vd);
     }
   }
 
-  // Backtrack: from the terminating point (n, m) on diagonal kEnd back to
-  // (0, 0), collecting runs in reverse order, merging runs of one kind.
   const rev = [];
   const pushRun = (kind, count) => {
     const top = rev[rev.length - 1];
@@ -148,40 +149,33 @@ function editRuns(a, b) {
   let cy = m;
   for (let d = D; d >= 1; d--) {
     const prev = trace[d - 1];
-    const prevLen = 2 * d - 1;
-    const pj = k + d - 2;
-    const pk = k + d;
-    const xDel = pj >= 0 ? prev[pj] : -1;
-    const xIns = pk < prevLen ? prev[pk] : -1;
-    const canDel = xDel >= 0 && xDel < n;
-    const canIns = xIns >= 0 && xIns - (k + 1) < m;
+    // Diagonal k - 1 lives at index k + d - 2 (valid when k > -d),
+    // diagonal k + 1 at index k + d (valid when k < d).
+    const sDel = k > -d ? prev[k + d - 2] : 0;
+    const sIns = k < d ? prev[k + d] : 0;
+    const canDel = sDel !== 0 && sDel - 1 < n;
+    const canIns = sIns !== 0 && sIns - 1 - (k + 1) < m;
     let px;
     let py;
     let kind;
     let nx;
     let ny;
     let nk;
-    if (canDel && (!canIns || xDel + 1 >= xIns)) {
-      // Deletion: from (xDel, xDel - (k - 1)) on diagonal k - 1, one old
-      // line on, landing at (px, py) on diagonal k.
-      px = xDel + 1;
+    if (canDel && (!canIns || sDel >= sIns - 1)) {
+      px = sDel;
       py = px - k;
       kind = DELETE;
-      nx = xDel;
-      ny = xDel - (k - 1);
+      nx = sDel - 1;
+      ny = nx - (k - 1);
       nk = k - 1;
     } else {
-      // Insertion: from (xIns, xIns - (k + 1)) on diagonal k + 1, one new
-      // line on, landing at (px, py) on diagonal k.
-      px = xIns;
+      px = sIns - 1;
       py = px - k;
       kind = INSERT;
-      nx = xIns;
-      ny = xIns - (k + 1);
+      nx = sIns - 1;
+      ny = nx - (k + 1);
       nk = k + 1;
     }
-    // The snake from the step's landing point (px, py) to this d's point
-    // (cx, cy): kept lines.
     const snake = cx - px;
     if (snake > 0) pushRun(KEEP, snake);
     pushRun(kind, 1);
@@ -189,30 +183,29 @@ function editRuns(a, b) {
     cy = ny;
     k = nk;
   }
-  // The d = 0 snake, from (0, 0) to (cx, cy) on diagonal 0.
   if (cx > 0) pushRun(KEEP, cx);
   rev.reverse();
   return rev;
 }
 
-/** A line as the patch writes it: its op, the line, a newline, and "%" on a line of its own when it had none. */
-function written(op, line) {
-  return line.endsWith('\n') ? op + line : op + line + '\n%\n';
+// A line as the patch writes it: its op, the line, a newline, and "%" on a
+// line of its own when it had none. part is the line without its newline;
+// hasNL says whether the text gave it one (every line but a bare last line).
+function written(op, part, hasNL) {
+  return hasNL ? op + part + '\n' : op + part + '\n%\n';
 }
 
-/** make.fun's own patch of input.old into input.new, as one string. */
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
   const idsByLine = new Map();
   const nextId = { value: 0 };
-  const { lines: a, ids: ai } = splitLines(input.old, idsByLine, nextId);
-  const { lines: b, ids: bi } = splitLines(input.new, idsByLine, nextId);
-  const n = a.length;
-  const m = b.length;
+  const { parts: a, last: aLast, ids: ai } = splitLines(input.old, idsByLine, nextId);
+  const { parts: b, last: bLast, ids: bi } = splitLines(input.new, idsByLine, nextId);
+  const n = ai.length;
+  const m = bi.length;
 
-  // The common prefix, then the common suffix of what is left.
   let prefix = 0;
   while (prefix < n && prefix < m && ai[prefix] === bi[prefix]) prefix++;
   let suffix = 0;
@@ -223,8 +216,6 @@ export function run(input) {
   runs.push(...editRuns(ai.subarray(prefix, n - suffix), bi.subarray(prefix, m - suffix)));
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 
-  // The change runs: each a stretch of deletions and insertions between two
-  // kept lines, at old line o and new line p.
   const changes = [];
   let o = 0;
   let p = 0;
@@ -252,7 +243,6 @@ export function run(input) {
     }
   }
 
-  // The hunks: change runs at most 2 * CONTEXT kept lines apart share one.
   const hunks = [];
   for (const c of changes) {
     const h = hunks[hunks.length - 1];
@@ -273,12 +263,12 @@ export function run(input) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) out.push(written('=', a[at]));
-      for (let i = 0; i < c.dels; i++) out.push(written('-', a[c.o + i]));
-      for (let i = 0; i < c.ins; i++) out.push(written('+', b[c.p + i]));
+      for (; at < c.o; at++) out.push(written('=', a[at], at < aLast));
+      for (let i = 0; i < c.dels; i++) out.push(written('-', a[c.o + i], c.o + i < aLast));
+      for (let i = 0; i < c.ins; i++) out.push(written('+', b[c.p + i], c.p + i < bLast));
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) out.push(written('=', a[at]));
+    for (; at < oldEnd; at++) out.push(written('=', a[at], at < aLast));
   }
   return out.join('');
 }
